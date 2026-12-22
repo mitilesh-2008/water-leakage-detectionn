@@ -1,0 +1,187 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+
+// ================= SETTINGS =================
+const char* WIFI_NAME = "Bujju samsung";   // hotspot name (2.4GHz, space illaama)
+const char* WIFI_PASS = "Mitilesh";
+
+const char* BOT_TOKEN = "9217872598:AAGjg6e6tnUlT2LBnWaOycFRQGIp9Hkm6B0";   // Telegram BotFather token
+const char* CHAT_ID   = "7207652305";   // Telegram chat id
+
+// Wire panna aprom true pannunga
+const bool FLOW_ENABLED        = true;
+const bool ULTRA_ENABLED       = true;
+const bool VALVE_RELAY_ENABLED = false;
+
+// ================= PINS =================
+const int MOIST_PIN  = 34;
+const int BUZZER_PIN = 25;
+const int LED_PIN    = 2;
+const int RELAY_PIN  = 26;   // active-LOW relay: LOW = ON
+const int FLOW_PIN   = 27;
+const int TRIG_PIN   = 5;
+const int ECHO_PIN   = 18;
+const int RESET_BTN  = 0;    // BOOT button = valve reopen
+
+// ================= THRESHOLDS =================
+const int   MOIST_DROP        = 500;
+const int   MOIST_CONFIRM     = 3;
+const float FLOW_MIN_LPM      = 0.2;
+const int   FLOW_LEAK_SECONDS = 20;    // demo: 20s. Real use: 600+
+const int   TANK_LOW_CM       = 15;
+
+// ================= STATE =================
+volatile unsigned long pulses = 0;
+int moistBase = 0;
+int wetCount = 0, flowSeconds = 0;
+bool moistLeak = false, flowLeak = false, lowTank = false;
+bool sentMoist = false, sentFlow = false, sentTank = false;
+bool valveShut = false;
+
+void IRAM_ATTR countPulse() { pulses++; }
+
+int readAvg(int pin) {
+  long sum = 0;
+  for (int i = 0; i < 10; i++) { sum += analogRead(pin); delay(5); }
+  return sum / 10;
+}
+
+float readDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long d = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (d == 0) return -1;
+  return d * 0.0343 / 2;
+}
+
+String enc(String s) {
+  s.replace(" ", "%20");
+  s.replace("\n", "%0A");
+  return s;
+}
+
+void sendTelegram(String msg) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  String url = "https://api.telegram.org/bot" + String(BOT_TOKEN) +
+               "/sendMessage?chat_id=" + String(CHAT_ID) + "&text=" + enc(msg);
+  http.begin(client, url);
+  int code = http.GET();
+  Serial.print("Telegram code: ");
+  Serial.print(code);
+  Serial.print("  ");
+  Serial.println(http.errorToString(code));
+  http.end();
+}
+
+// condition rising edge la oru dhadava message, clear aana reset
+void edgeAlert(bool cond, bool &sent, String msg) {
+  if (cond && !sent) { sendTelegram(msg); sent = true; }
+  if (!cond) sent = false;
+}
+
+void setValve(bool shut) {
+  if (VALVE_RELAY_ENABLED) digitalWrite(RELAY_PIN, shut ? LOW : HIGH);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(RESET_BTN, INPUT_PULLUP);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(FLOW_PIN, INPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(RELAY_PIN, HIGH);   // relay OFF = valve open
+
+  if (FLOW_ENABLED) attachInterrupt(digitalPinToInterrupt(FLOW_PIN), countPulse, RISING);
+
+  WiFi.begin(WIFI_NAME, WIFI_PASS);
+  Serial.print("WiFi connecting");
+  unsigned long t = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t < 20000) { delay(500); Serial.print("."); }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print(" connected, IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println(" FAILED (offline mode)");
+  }
+
+  Serial.println("Calibrating... probe dry-a irukkattum");
+  delay(1500);
+  moistBase = readAvg(MOIST_PIN);
+  Serial.print("Moisture dry baseline: ");
+  Serial.println(moistBase);
+
+  sendTelegram("Brain Forge Leak System ONLINE");
+}
+
+void loop() {
+  unsigned long t0 = millis();
+
+  // WiFi reconnect (non-blocking)
+  static unsigned long lastWifi = 0;
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifi > 15000) {
+    lastWifi = millis();
+    WiFi.reconnect();
+  }
+
+  noInterrupts(); pulses = 0; interrupts();
+
+  // ---- 1. Moisture ----
+  int m = readAvg(MOIST_PIN);
+  wetCount = (m < moistBase - MOIST_DROP) ? wetCount + 1 : 0;
+  moistLeak = (wetCount >= MOIST_CONFIRM);
+
+  // ---- 2. Tank level ----
+  float dist = -1;
+  if (ULTRA_ENABLED) {
+    dist = readDistanceCm();
+    lowTank = (dist > TANK_LOW_CM);
+  }
+
+  // 1 second window complete aagura varaikkum wait (flow ku)
+  while (millis() - t0 < 1000) delay(5);
+
+  // ---- 3. Flow ----
+  float lpm = 0;
+  if (FLOW_ENABLED) {
+    noInterrupts(); unsigned long p = pulses; interrupts();
+    lpm = p / 7.5;                       // YF-S201: Hz / 7.5 = L/min
+    flowSeconds = (lpm >= FLOW_MIN_LPM) ? flowSeconds + 1 : 0;
+    flowLeak = (flowSeconds >= FLOW_LEAK_SECONDS);
+  }
+
+  // ---- Valve auto shutoff (latched) ----
+  bool waterLeak = moistLeak || flowLeak;
+  if (waterLeak && !valveShut) { valveShut = true; setValve(true); }
+  if (valveShut && !waterLeak && digitalRead(RESET_BTN) == LOW) {
+    valveShut = false; setValve(false);   // BOOT button = valve thirumba open
+    sendTelegram("Valve reopened manually");
+  }
+
+  // ---- Buzzer + LED ----
+  digitalWrite(BUZZER_PIN, waterLeak ? HIGH : LOW);
+  digitalWrite(LED_PIN, (waterLeak || valveShut) ? HIGH : LOW);
+
+  // ---- Telegram alerts ----
+  String vn = VALVE_RELAY_ENABLED ? " Valve CLOSED." : "";
+  edgeAlert(moistLeak, sentMoist, "LEAK DETECTED! Water found at sensor." + vn);
+  edgeAlert(flowLeak,  sentFlow,  "HIDDEN LEAK! Continuous flow " + String(flowSeconds) +
+                                  " s (" + String(lpm, 1) + " L/min)." + vn);
+  edgeAlert(lowTank,   sentTank,  "Tank level LOW (" + String(dist, 0) + " cm).");
+
+  // ---- Serial ----
+  Serial.print("Moist:"); Serial.print(m);
+  Serial.print(" | Flow:"); Serial.print(lpm, 1);
+  Serial.print(" L/min | Tank:"); Serial.print(dist, 0);
+  Serial.print("cm | Valve:"); Serial.print(valveShut ? "CLOSED" : "OPEN");
+  Serial.print(" | ");
+  Serial.println(waterLeak ? "ALARM" : "ok");
+}
